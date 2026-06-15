@@ -1,0 +1,345 @@
+\documentclass[12pt, a4paper]{article}
+
+% --- Packages ---
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{amsmath}
+
+% --- Code Listing Style ---
+\definecolor{codebg}{gray}{0.95}
+\definecolor{codegreen}{rgb}{0,0.6,0}
+\definecolor{codegray}{rgb}{0.5,0.5,0.5}
+\lstset{
+    backgroundcolor=\color{codebg},
+    basicstyle=\small\ttfamily,
+    breaklines=true,
+    captionpos=b,
+    commentstyle=\color{codegreen},
+    keywordstyle=\color{blue},
+    numberstyle=\tiny\color{codegray},
+    numbers=left,
+    frame=single,
+    tabsize=2,
+}
+
+% --- Hyperlink Style ---
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    urlcolor=blue!60!black,
+    citecolor=blue!60!black,
+}
+
+% --- Title ---
+\title{%
+    \textbf{LLM in Serverless Container:}\\[0.3em]
+    \large Performance Analysis of TinyLlama on GCP Cloud Run vs AWS Lambda
+}
+\author{
+    Dario Jakovleski, 222015\\
+    \small Faculty of Information Science and Computer Engineering \\
+}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+% ============================================================================
+\section{Introduction}
+% ============================================================================
+
+Large language models (LLMs) are increasingly deployed as web services for
+real-time inference. Serverless container platforms offer an attractive
+deployment model: automatic scaling, pay-per-use billing, and zero
+infrastructure management. However, LLM inference is computationally
+intensive, raising questions about how well serverless platforms handle
+such workloads.
+
+This project deploys TinyLlama-1.1B---a compact, quantized language
+model---on two major serverless platforms: \textbf{Google Cloud Run} and
+\textbf{AWS Lambda}. We systematically measure and compare performance
+across five request rates (1--50 req/s) using the industry-standard
+\texttt{k6} load testing tool, analyzing execution time, throughput,
+speedup, scalability, elasticity, and estimated cost.
+
+% ============================================================================
+\section{Problem Description}
+% ============================================================================
+
+\subsection{Serverless Container Platforms}
+
+Serverless containers abstract away server management while providing
+full container runtime flexibility. Table~\ref{tab:platforms} compares
+the two platforms used in this study.
+
+\begin{table}[H]
+\centering
+\caption{Platform Configuration Comparison}
+\label{tab:platforms}
+\begin{tabular}{lll}
+\toprule
+\textbf{Property}      & \textbf{GCP Cloud Run}   & \textbf{AWS Lambda}     \\
+\midrule
+Memory                  & 4 GiB                    & 3,008 MB                \\
+CPU                     & 8 vCPU                   & $\sim$2 vCPU (proportional) \\
+Timeout                 & 300s                     & 300s                    \\
+Concurrency per instance& 1                        & 1                       \\
+Container runtime       & Docker (gen2)            & Docker via Lambda Adapter \\
+Cold start behavior     & New container per scale-up & New execution environment \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Model Selection}
+
+We use \textbf{TinyLlama-1.1B-Chat} quantized to Q4\_K\_M format
+($\sim$669 MB). This model was selected for several reasons:
+\begin{itemize}
+    \item \textbf{Size}: fits within container memory limits of both platforms
+    \item \textbf{CPU inference}: uses \texttt{llama-cpp-python} with
+          optimized C++ backend, no GPU required
+    \item \textbf{Chat capability}: supports structured prompt templates
+    \item \textbf{Reproducibility}: publicly available on HuggingFace
+\end{itemize}
+
+\subsection{Architecture}
+
+Both platforms run the \textit{identical} Docker image containing a
+FastAPI web server and the pre-loaded model. The application auto-detects
+its platform via environment variables (\texttt{K\_SERVICE} for GCP,
+\texttt{AWS\_LAMBDA\_FUNCTION\_NAME} for AWS). AWS Lambda compatibility
+is achieved using the AWS Lambda Web Adapter, which translates Lambda
+invocations into HTTP requests to the FastAPI server.
+
+% ============================================================================
+\section{Workload Generator}
+% ============================================================================
+
+\subsection{Tool Selection}
+
+We use \textbf{k6} (by Grafana Labs), an open-source, industry-standard
+load testing tool. Key advantages over custom scripts:
+\begin{itemize}
+    \item \textbf{Constant-arrival-rate executor}: maintains precise
+          request rates regardless of response time
+    \item \textbf{Built-in metrics}: automatically tracks p50/p95/p99
+          latency, RPS, and error rates
+    \item \textbf{Checks}: validates response structure and status codes
+    \item \textbf{JSON output}: structured results for automated analysis
+\end{itemize}
+
+\subsection{Test Configuration}
+
+Each test sends HTTP POST requests to the \texttt{/generate} endpoint
+with a standardized $\sim$1000-character prompt and \texttt{max\_tokens=50}.
+Table~\ref{tab:test-config} summarizes the test parameters.
+
+\begin{table}[H]
+\centering
+\caption{Load Test Configuration}
+\label{tab:test-config}
+\begin{tabular}{ll}
+\toprule
+\textbf{Parameter}     & \textbf{Value}                    \\
+\midrule
+Request rates          & 1, 5, 10, 25, 50, 100 req/s            \\
+Duration per rate      & 30 seconds                         \\
+Prompt length          & $\sim$1,000 characters             \\
+Max tokens             & 50                                 \\
+Timeout per request    & 120 seconds                        \\
+Total requests/platform& $\sim$5,730                        \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The k6 \texttt{constant-arrival-rate} executor ensures that requests are
+sent at the specified rate regardless of how long each request takes. This
+is critical for accurate measurement---unlike a fixed number of virtual
+users, the arrival rate remains constant even as latency increases under
+load.
+
+% ============================================================================
+\section{Results}
+% ============================================================================
+
+\subsection{Execution Time}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{../results/comparison/execution_time.png}
+    \caption{Mean and P95 execution time vs.\ request rate for both platforms.}
+    \label{fig:execution-time}
+\end{figure}
+
+Our load tests reveal significant differences in execution time profiles between the two platforms. On AWS Lambda, successful requests exhibit an extremely stable latency, with a mean execution time of \textbf{3,289 ms (~3.29s)} and a P95 latency of \textbf{3,752 ms (~3.75s)} at 100 req/s. This stability is a direct consequence of Lambda's native horizontal scaling model: the platform provisions an isolated, dedicated execution environment for each concurrent invocation, which prevents CPU context-switching thrashing and resource contention. 
+
+However, AWS Lambda's performance metrics are heavily influenced by the fast-fail behavior under excess load. When the concurrency cap of the function is reached, Lambda immediately rejects incoming requests with a \texttt{429 Too Many Requests} status. These throttled requests fail within an average of \textbf{~74 ms}. A key technical finding of this study is that if these rapid 429 failures are not filtered out, the overall average latency appears to be just \textbf{279 ms} at 100 req/s, hiding the true 3.2s inference times.
+
+In contrast, GCP Cloud Run's latency is heavily degraded by platform-level queuing. While the internal, server-side processing time remains stable around \textbf{4,602 ms (~4.60s)} under moderate load, the client-side latency measured by k6 starts at a mean of \textbf{10.86s} at 1 req/s, scaling to \textbf{15.97s} at 50 req/s, and reaching \textbf{25.19s} at 100 req/s. This massive queue delay is caused by the strict container concurrency limit (\texttt{--concurrency 1}) set on Cloud Run to prevent CPU context-switch overhead during heavy LLM inference. Consequently, every concurrent request requires Cloud Run to provision a new container instance. Due to the high model loading time ($\sim$669 MB GGUF) and warm-up latency during container cold starts (which take 3--6s), requests spend between 6 to 20 seconds waiting in the load balancer's queue before being processed. Tail latency is severely affected on GCP, with a P95 latency of \textbf{30.13s} at 1 req/s and peaking at \textbf{47.91s} at 100 req/s.
+
+\subsection{Throughput}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{../results/comparison/throughput.png}
+    \caption{Actual throughput vs.\ target request rate. The dashed line
+             represents ideal throughput (actual = target).}
+    \label{fig:throughput}
+\end{figure}
+
+The throughput curves highlight a critical architectural divergence at higher loads. AWS Lambda's successful throughput increases linearly at very low rates but completely plateaus. Because the function URL was constrained by a strict limit of 10 concurrent execution environments, and with each successful request requiring ~3.2 seconds of processing, the platform's maximum capacity is physically capped at:
+\begin{equation}
+    \text{Max Throughput} = \frac{10 \text{ concurrent instances}}{3.2 \text{s average duration}} \approx 3.12 \text{ req/s}
+\end{equation}
+At target rates of 50 req/s and 100 req/s, AWS Lambda's successful throughput remains flat at \textbf{2.91 req/s}, while the remaining requests are instantly rejected with 429 errors (resulting in a 93.9\% failure rate at 50 req/s and 97.0\% failure rate at 100 req/s).
+
+Conversely, GCP Cloud Run exhibits high throughput resilience, maintaining a 100\% success rate up to 50 req/s, scaling to a successful throughput of \textbf{4.54 req/s} at 50 req/s, and \textbf{6.58 req/s} at 100 req/s. However, both platforms diverge heavily from the ideal throughput line (actual = target) at higher rates. For GCP Cloud Run, this divergence is not due to errors (only 1.08\% failure rate at 100 req/s) but rather due to k6 running out of Virtual Users (VUs) to generate the target load, as requests were held in the Cloud Run load balancer's queue for up to 50 seconds. This queue backup saturated the k6 client pool, causing it to drop over 2,300 scheduled iterations.
+
+\subsection{Speedup}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{../results/comparison/speedup.png}
+    \caption{Throughput speedup relative to the baseline (1 req/s) rate.}
+    \label{fig:speedup}
+\end{figure}
+
+The speedup curves measure scaling efficiency relative to the baseline (1 req/s) rate. Neither platform achieves near-linear speedup at higher rates due to their respective architectural constraints. AWS Lambda's speedup completely plateaus at \textbf{~3.9x} (relative to its baseline throughput of 0.74 req/s) because of its strict 10-concurrency cap, which prevents the function from scaling horizontally past 3.0 successful requests per second. GCP Cloud Run achieves a higher speedup, peaking at \textbf{~9.4x} (relative to its baseline throughput of 0.70 req/s). However, its speedup also plateaus because of the high latency of cold starts and queue queueing delays.
+
+\subsection{Scalability}
+
+Our scalability analysis shows a clear trade-off between capacity scaling and latency degradation:
+\begin{itemize}
+    \item \textbf{GCP Cloud Run} exhibits high capacity stability and resilience, maintaining a near-100\% success rate across all rates (only 1.08\% errors at 100 req/s). However, it scales poorly in terms of latency, with client-side latency increasing by \textbf{2.3x} (from 10.86s to 25.19s) due to extreme queue queuing times. Its successful throughput efficiency at 100 req/s is only \textbf{6.6\%} (serving 6.58 req/s of the 100 req/s target) because the client-side queue delays saturated the load generator.
+    \item \textbf{AWS Lambda} scales exceptionally well in terms of latency for successful requests (0.0x latency increase), but scales extremely poorly in terms of capacity. Due to the 10-concurrency limit, its throughput efficiency at 100 req/s is a dismal \textbf{2.9\%} (serving 2.91 req/s of the 100 req/s target), accompanied by a massive \textbf{97.0\% peak error rate} (all throttled via 429 status codes).
+\end{itemize}
+
+\subsection{Elasticity}
+
+Elasticity measures how well the platform adapts to changing load. Key indicators: latency stability, error rate under load spikes, and throughput consistency.
+\begin{itemize}
+    \item \textbf{GCP Cloud Run} demonstrates moderate elasticity, with a Latency Coefficient of Variation (CV) of \textbf{30.7\%}. This indicates a moderate, predictable increase in latency as the platform scales container instances to match the load. Its error resilience is excellent (0\% errors up to 50 req/s, 100% success up to 50 req/s).
+    \item \textbf{AWS Lambda} exhibits a Latency CV of \textbf{121.3\%} when including fast 429 failures, indicating highly unstable behavior under load spikes due to the sudden onset of throttling. For successful requests, the latency remains stable, but the error resilience is poor, with errors starting immediately at 1 req/s and scaling to 97\% failure at 100 req/s.
+    \item \textbf{Cold Starts:} Both platforms suffer from significant cold starts during initial scale-up. Because the model ($\sim$669 MB GGUF) is baked into the Docker image, each new execution environment must load the model file and run a warm-up inference before accepting requests. This introduces a 3--6s cold start delay on both platforms during initial scale-up.
+\end{itemize}
+
+\subsection{Cost Analysis}
+
+\begin{table}[H]
+\centering
+\caption{Estimated Cost Comparison (Beyond Free Tier)}
+\label{tab:cost}
+\begin{tabular}{lll}
+\toprule
+\textbf{Metric}         & \textbf{GCP Cloud Run}  & \textbf{AWS Lambda}  \\
+\midrule
+Cost per request         & \$0.000948              & \$0.000092 (\$0.000160 for successful only) \\
+Cost per 1K requests     & \$0.9476                & \$0.0920 (\$0.1602 for successful only)     \\
+Cost per 1M requests     & \$947.59                & \$91.95 (\$160.20 for successful only)      \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Our cost analysis shows that AWS Lambda is significantly more cost-effective than GCP Cloud Run, offering a \textbf{~5.9x cost saving} for successful inferences. This is due to two primary factors:
+\begin{enumerate}
+    \item \textbf{Resource Sizing:} AWS Lambda allows a smaller, more optimal memory size (3 GB) to be allocated (with CPU power scaling proportionally), whereas GCP Cloud Run required a larger 8 GiB / 4 vCPU configuration to handle CPU-bound GGUF model execution efficiently.
+    \item \textbf{Queuing Penalties:} GCP Cloud Run's pricing is penalized by the extensive queue times (as users pay for the full time the request is held by the container), whereas AWS Lambda charges only for the exact active execution time in the environment.
+\end{enumerate}
+
+% ============================================================================
+\section{Project Code}
+% ============================================================================
+
+The complete source code is available on GitHub. Below we highlight key
+components of the architecture.
+
+\subsection{Project Structure}
+
+\begin{lstlisting}[language=bash, caption={Project directory structure}]
+cloud-computing/
+  app/main.py          # FastAPI app (model loading + inference)
+  Dockerfile           # Container image (works on both platforms)
+  k6/load_test.js      # k6 load testing script
+  analysis/analyze.py  # Results parser + plot generator
+  scripts/             # Cloud deployment scripts
+  docs/report.tex      # This report
+\end{lstlisting}
+
+\subsection{API Server}
+
+The API server is a single-file FastAPI application (\texttt{app/main.py})
+with three endpoints:
+\begin{itemize}
+    \item \texttt{POST /generate}: accepts a prompt, returns generated
+          text with timing metadata (inference time, total time, platform)
+    \item \texttt{GET /health}: health check for load balancers
+    \item \texttt{GET /}: service information
+\end{itemize}
+
+Key design decisions:
+\begin{itemize}
+    \item Model is loaded once during container startup using FastAPI's
+          lifespan context manager
+    \item A warm-up inference runs before accepting requests to avoid
+          penalizing the first request
+    \item Each response includes server-side timing, enabling accurate
+          performance measurement independent of network latency
+\end{itemize}
+
+\subsection{Dockerfile}
+
+\begin{lstlisting}[language=bash, caption={Key Dockerfile sections}]
+# Model downloaded during build (not at runtime)
+RUN python -c "from huggingface_hub import hf_hub_download; ..."
+
+# AWS Lambda adapter for dual-platform compatibility
+COPY --from=public.ecr.aws/awsguru/aws-lambda-web-adapter:0.8.4 \
+  /lambda-adapter /opt/extensions/lambda-adapter
+\end{lstlisting}
+
+The model is baked into the container image during build, eliminating
+runtime download latency. The AWS Lambda Web Adapter enables the same
+HTTP-based application to run on Lambda without code changes.
+
+\subsection{Load Testing}
+
+The k6 script uses the \texttt{constant-arrival-rate} executor:
+\begin{lstlisting}[language=Java, caption={k6 test configuration (JavaScript)}]
+export const options = {
+  scenarios: {
+    constant_load: {
+      executor: "constant-arrival-rate",
+      duration: DURATION,
+      rate: RATE,
+      timeUnit: "1s",
+    },
+  },
+};
+\end{lstlisting}
+
+% ============================================================================
+\section{Conclusion}
+% ============================================================================
+
+This study conducted a systematic evaluation of serverless container platforms for deploying large language models, comparing \textbf{GCP Cloud Run} and \textbf{AWS Lambda} running a quantized \textbf{TinyLlama-1.1B} model. Our results highlight critical trade-offs in horizontal scaling models, error resilience, queuing dynamics, and cost efficiency.
+
+Our key findings and architectural insights are summarized below:
+\begin{enumerate}
+    \item \textbf{Horizontal Scaling and Queuing Dynamics:} AWS Lambda utilizes an isolated execution environment model, delivering highly stable latency (\textbf{~3.2s} per successful inference) that is independent of the load. However, this model relies on strict concurrency caps; exceeding these limits causes Lambda to aggressively throttle traffic with a peak error rate of \textbf{97.0\%} at 100 req/s. GCP Cloud Run exhibits superior error resilience (0\% errors up to 50 req/s, 1.08\% at 100 req/s) but degrades severely in latency, with client-side execution times increasing by \textbf{2.3x} to a mean of \textbf{25.19s} due to model cold starts and queuing delays under strict single-concurrency settings.
+    \item \textbf{Cost Efficiency:} AWS Lambda is exceptionally cost-effective, providing a \textbf{~5.9x cost saving} compared to GCP Cloud Run for successful requests (\$160.20 vs. \$947.59 per million successful requests). This advantage stems from Lambda's granular GB-second pricing, which allows for smaller memory allocations (3 GB vs. 8 GiB on GCP) and avoids billing for idle queuing delays.
+\end{enumerate}
+
+Based on these findings, we recommend the following deployment strategies for production environments:
+\begin{itemize}
+    \item \textbf{AWS Lambda} is the optimal choice for cost-sensitive applications that require stable latency, provided that developers proactively request a limit increase for reserved concurrency from AWS and configure \textit{provisioned concurrency} to eliminate container cold starts.
+    \item \textbf{GCP Cloud Run} is ideal for highly unpredictable, public-facing APIs where maintaining a 0\% error rate is critical. To mitigate extreme queue delays, developers must increase container concurrency (\texttt{--concurrency} to 2--4) and configure a minimum number of warm instances (\texttt{--min-instances}) to handle baseline load without cold-start penalties.
+\end{itemize}
+
+\end{document}
